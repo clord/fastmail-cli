@@ -1,6 +1,8 @@
 mod auth;
 mod bulk;
 mod calendar;
+#[cfg(feature = "classify")]
+mod classify;
 mod contacts;
 mod delete;
 mod download;
@@ -14,6 +16,7 @@ mod list;
 mod mailbox;
 mod masked;
 mod r#move;
+mod notjunk;
 mod read;
 mod replied;
 mod reply;
@@ -25,6 +28,8 @@ mod watch;
 
 pub use auth::*;
 pub use calendar::*;
+#[cfg(feature = "classify")]
+pub use classify::*;
 pub use contacts::*;
 pub use delete::*;
 pub use download::*;
@@ -38,6 +43,7 @@ pub use list::*;
 pub use mailbox::*;
 pub use masked::*;
 pub use r#move::*;
+pub use notjunk::*;
 pub use read::*;
 pub use replied::*;
 pub use reply::*;

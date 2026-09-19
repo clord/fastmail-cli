@@ -54,6 +54,24 @@ html2text = "0.17.1"
 scraper = "0.27.0"
 pulldown-cmark = "0.13.4"
 url = "2.5.8"
+candle-core = { version = "0.11", optional = true }
+candle-nn = { version = "0.11", optional = true }
+candle-transformers = { version = "0.11", optional = true }
+# Same version and regex backend candle-core already pulls in, so only one copy builds.
+tokenizers = { version = "0.22", optional = true, default-features = false, features = [
+  "onig"
+] }
+
+[features]
+default = ["classify"]
+# Local mail classifier (embedding model + trained linear head). Pure Rust, but
+# heavy to compile; build with --no-default-features to leave it out.
+classify = [
+  "dep:candle-core",
+  "dep:candle-nn",
+  "dep:candle-transformers",
+  "dep:tokenizers"
+]
 
 [dev-dependencies]
 tempfile = "3"

@@ -1,5 +1,7 @@
 mod caldav;
 mod carddav;
+#[cfg(feature = "classify")]
+mod classify;
 mod commands;
 mod config;
 mod error;
@@ -171,6 +173,109 @@ impl From<FilterArgs> for commands::SearchFilter {
     fn from(a: FilterArgs) -> Self {
         a.base.into_filter(a.keywords)
     }
+}
+
+// Parsed once per run, so the size gap between variants costs nothing.
+#[cfg(feature = "classify")]
+#[derive(Subcommand)]
+#[allow(clippy::large_enum_variant)]
+enum ClassifyCommands {
+    /// Train on already-filed mail: the mailbox a message sits in is its label
+    ///
+    /// Holds out the newest mail of each mailbox to measure accuracy and fit
+    /// the confidence scale, prints how much mail each --min-confidence would
+    /// file and how much of that would be wrong, then trains on everything.
+    /// Inbox, Drafts, Sent, Trash and Junk are never labels.
+    Train {
+        /// Mailbox path globs to learn from, e.g. 'Work/*' Newsletters (repeatable)
+        #[arg(long = "labels-from", num_args = 1.., required = true)]
+        labels_from: Vec<String>,
+
+        /// Mailbox path globs to leave out, e.g. '*/ToReview' (repeatable)
+        #[arg(long, num_args = 1..)]
+        exclude: Vec<String>,
+
+        /// Where to write the model (default: ~/.config/fastmail-cli/classify.json)
+        #[arg(long)]
+        model: Option<std::path::PathBuf>,
+
+        /// Hugging Face repo of a BERT-family embedding model
+        #[arg(long)]
+        embed_model: Option<String>,
+
+        /// Newest messages to take from each mailbox
+        #[arg(long, default_value = "400")]
+        max_per_label: u32,
+
+        /// Mailboxes with fewer messages than this are skipped
+        #[arg(long, default_value = "5")]
+        min_per_label: usize,
+
+        /// Share of each mailbox's newest mail held out for grading
+        #[arg(long, default_value = "0.2")]
+        holdout: f64,
+
+        /// Full-batch training steps
+        #[arg(long, default_value = "1000")]
+        epochs: usize,
+
+        /// Adam learning rate
+        #[arg(long, default_value = "0.05")]
+        learning_rate: f64,
+
+        /// L2 penalty on the weights; raise it if held-out accuracy trails training
+        #[arg(long, default_value = "0.0001")]
+        l2: f64,
+    },
+
+    /// Predict a mailbox for emails (by id(s) or by search filter)
+    ///
+    /// Read-only unless --apply. With --apply, a message moves only when the
+    /// top prediction reaches --min-confidence; the rest stay where they are.
+    /// Never moves mail into Inbox, Drafts, Sent, Trash or Junk.
+    Predict {
+        /// Email ID(s); omit to select targets via filter flags
+        ids: Vec<String>,
+
+        #[command(flatten)]
+        filter: FilterArgs,
+
+        /// Maximum targets to resolve from a filter
+        #[arg(short, long, default_value = "50")]
+        limit: u32,
+
+        /// Model file (default: ~/.config/fastmail-cli/classify.json)
+        #[arg(long)]
+        model: Option<std::path::PathBuf>,
+
+        /// Move confident predictions to their mailbox
+        #[arg(long)]
+        apply: bool,
+
+        /// Confidence the top prediction needs before --apply moves a message
+        #[arg(long, default_value = "0.9")]
+        min_confidence: f32,
+
+        /// With --apply: keyword to set on every message processed (repeatable)
+        #[arg(long, action = clap::ArgAction::Append)]
+        mark: Vec<String>,
+
+        /// With --apply: keyword to set on messages left in place (repeatable)
+        #[arg(long, action = clap::ArgAction::Append)]
+        mark_unclear: Vec<String>,
+
+        /// Ranked predictions to report per message
+        #[arg(long, default_value = "3")]
+        top: usize,
+
+        /// With --apply: report what would happen without mutating
+        #[arg(long)]
+        dry_run: bool,
+
+        /// One JSON object per line instead of a single envelope
+        #[arg(long)]
+        jsonl: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -522,6 +627,45 @@ enum Commands {
         #[arg(short = 'y', long)]
         yes: bool,
     },
+
+    /// Mark emails as not junk and move them on (the inverse of `spam`)
+    ///
+    /// Clears `$junk`, sets `$notjunk`, and moves each message to the Inbox
+    /// (or --to-mailbox/--to-id). With no ids and no filter it empties the
+    /// --dropbox mailbox: drag mail out of Junk into that mailbox in any
+    /// client, then run `notjunk`.
+    Notjunk {
+        /// Email ID(s); omit to select targets via filter flags or the drop-box
+        ids: Vec<String>,
+
+        /// Mailbox emptied when neither ids nor a filter are given
+        #[arg(long, default_value = "NotJunk")]
+        dropbox: String,
+
+        /// Destination mailbox by name (default: Inbox)
+        #[arg(long = "to-mailbox", visible_alias = "to-name")]
+        to_mailbox: Option<String>,
+
+        /// Destination mailbox id
+        #[arg(long)]
+        to_id: Option<String>,
+
+        #[command(flatten)]
+        filter: FilterArgs,
+
+        /// Maximum targets to resolve from a filter
+        #[arg(short, long, default_value = "50")]
+        limit: u32,
+
+        /// Show would-be-affected emails and action without mutating
+        #[arg(long)]
+        dry_run: bool,
+    },
+
+    /// Classify mail into mailboxes with a local model trained on your filed mail
+    #[cfg(feature = "classify")]
+    #[command(subcommand)]
+    Classify(ClassifyCommands),
 
     /// Add or remove keywords on emails (by id(s) or by search filter)
     Flag {
@@ -1185,6 +1329,87 @@ async fn main() {
             let search_filter = filter.into_filter(KeywordSelectArgs::default());
             commands::flag_bulk(ids, search_filter, keywords, remove, limit, dry_run).await
         }
+
+        Commands::Notjunk {
+            ids,
+            dropbox,
+            to_mailbox,
+            to_id,
+            filter,
+            limit,
+            dry_run,
+        } => {
+            commands::notjunk_bulk(
+                ids,
+                filter.into(),
+                dropbox,
+                to_mailbox,
+                to_id,
+                limit,
+                dry_run,
+            )
+            .await
+        }
+
+        #[cfg(feature = "classify")]
+        Commands::Classify(cmd) => match cmd {
+            ClassifyCommands::Train {
+                labels_from,
+                exclude,
+                model,
+                embed_model,
+                max_per_label,
+                min_per_label,
+                holdout,
+                epochs,
+                learning_rate,
+                l2,
+            } => {
+                commands::classify_train(commands::TrainArgs {
+                    labels_from,
+                    exclude,
+                    model,
+                    embed_model,
+                    max_per_label,
+                    min_per_label,
+                    holdout,
+                    params: commands::TrainParams {
+                        epochs,
+                        learning_rate,
+                        l2,
+                    },
+                })
+                .await
+            }
+            ClassifyCommands::Predict {
+                ids,
+                filter,
+                limit,
+                model,
+                apply,
+                min_confidence,
+                mark,
+                mark_unclear,
+                top,
+                dry_run,
+                jsonl,
+            } => {
+                commands::classify_predict(commands::PredictArgs {
+                    ids,
+                    filter: filter.into(),
+                    limit,
+                    model,
+                    apply,
+                    min_confidence,
+                    mark,
+                    mark_unclear,
+                    top,
+                    dry_run,
+                    jsonl,
+                })
+                .await
+            }
+        },
 
         Commands::Links { email_id } => commands::extract_email_links(&email_id).await,
 
