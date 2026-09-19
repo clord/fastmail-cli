@@ -7,7 +7,13 @@ CLI for Fastmail's JMAP API. Read, search, send, and manage emails from your ter
 | Feature               | Description                                                            |
 | --------------------- | ---------------------------------------------------------------------- |
 | **Email**             | List, search, read, send, reply, forward, threads, identity selection, HTML bodies, file attachments |
-| **Mailboxes**         | List folders, move emails, mark spam/read                              |
+| **Mailboxes**         | List, create and delete folders; move emails; mark spam / not junk / read |
+| **Bulk Actions**      | `move`, `spam`, `notjunk`, `delete`, `flag` take ids or a search filter, with `--dry-run` |
+| **Keywords**          | Set and clear JMAP keywords; search by keyword present or absent      |
+| **Classifier**        | Local model that learns your folders from mail you already filed      |
+| **Push**              | `watch` streams account changes over JMAP push (SSE)                   |
+| **Export**            | Save the raw RFC 5322 `.eml`; extract links with tracking stripped     |
+| **Calendar**          | List calendars and create events via CalDAV                            |
 | **Contacts**          | Search, create, update, delete contacts via CardDAV                    |
 | **Attachments**       | Download files, extract text, resize images                            |
 | **Text Extraction**   | 56 formats via [kreuzberg](https://github.com/kreuzberg-dev/kreuzberg) |
@@ -32,6 +38,13 @@ mise use -g github:radiosilence/fastmail-cli
 
 ```bash
 cargo install --git https://github.com/radiosilence/fastmail-cli
+```
+
+The `classify` command pulls in an ML runtime ([candle](https://github.com/huggingface/candle))
+and adds to compile time. To build without it:
+
+```bash
+cargo install --git https://github.com/radiosilence/fastmail-cli --no-default-features
 ```
 
 ### Authentication
@@ -189,9 +202,44 @@ fastmail-cli send \
 ### Move Email
 
 ```bash
-fastmail-cli move EMAIL_ID --to Archive
-fastmail-cli move EMAIL_ID --to Trash
+fastmail-cli move EMAIL_ID --to-mailbox Archive
+fastmail-cli move EMAIL_ID --to-mailbox "Work/Receipts"   # Parent/Child path
+fastmail-cli move EMAIL_ID --to-id MAILBOX_ID
 ```
+
+### Bulk Actions
+
+`move`, `spam`, `notjunk`, `delete` and `flag` take either email ids or the same
+filter flags as `search`. Preview a filter with `--dry-run` before running it. A
+filter resolves at most `--limit` emails (default 50), so set it above the
+dry-run count.
+
+```bash
+# Preview, then move
+fastmail-cli move --from-domain example.com --before 2025-01-01 --to-mailbox Archive --dry-run
+fastmail-cli move --from-domain example.com --before 2025-01-01 --to-mailbox Archive --limit 500
+
+# Trash, or destroy for good
+fastmail-cli delete --mailbox Newsletters --before 2024-01-01 -y
+fastmail-cli delete EMAIL_ID --hard -y
+```
+
+`--from-domain` matches the sender's domain exactly; `--from` is a substring
+match and would also catch subdomains.
+
+### Keywords
+
+```bash
+# Set or clear keywords, by id or by filter
+fastmail-cli flag EMAIL_ID --keyword '$processed'
+fastmail-cli flag --mailbox Inbox --from-domain example.com --keyword '$processed'
+fastmail-cli flag EMAIL_ID --keyword '$processed' --remove
+
+# Select by keyword present or absent
+fastmail-cli search --mailbox Inbox --not-keyword '$processed'
+```
+
+A keyword that marks "done" plus `--not-keyword` makes a script safe to re-run.
 
 ### Mark as Spam
 
@@ -201,6 +249,125 @@ fastmail-cli spam EMAIL_ID
 
 # Skip confirmation
 fastmail-cli spam EMAIL_ID -y
+```
+
+### Mark as Not Junk
+
+The inverse of `spam`: clears `$junk`, sets `$notjunk`, and moves the message to
+the Inbox (or `--to-mailbox` / `--to-id`).
+
+```bash
+fastmail-cli notjunk EMAIL_ID
+
+# With no ids and no filter, empty a drop-box mailbox (default: NotJunk)
+fastmail-cli notjunk
+fastmail-cli notjunk --dropbox "Not Spam" --dry-run
+```
+
+The drop-box form suits a phone or webmail: drag a false positive out of Junk
+into `NotJunk`, and a scheduled `fastmail-cli notjunk` does the rest.
+
+### Classify
+
+`classify` files mail with a model trained on your own account. The mailbox a
+message sits in is its label, so there is nothing to annotate: file mail as you
+always have, then train.
+
+```bash
+# Learn from filed mail. Globs match mailbox paths; * crosses "/".
+fastmail-cli classify train \
+  --labels-from 'Work/*' 'Home/*' Newsletters \
+  --exclude '*/ToReview'
+
+# What would it do with this message? (read-only)
+fastmail-cli classify predict EMAIL_ID
+
+# File what it is sure of; leave the rest where it is
+fastmail-cli classify predict --mailbox Inbox --not-keyword '$classified' \
+  --apply --min-confidence 0.9 --mark '$classified' --dry-run
+```
+
+**Training** holds out the newest fifth of each mailbox, trains on the rest, and
+reports how the model did on the held-out mail: accuracy per mailbox, the pairs
+of mailboxes it confuses most, and a table showing, for each `--min-confidence`,
+how much mail would be filed and how much of that would be wrong. Pick your
+threshold from that table. It then retrains on everything and writes the model
+to `~/.config/fastmail-cli/classify.json` (or `--model`).
+
+**Prediction** is read-only unless you pass `--apply`. With `--apply`, a message
+moves only when the top prediction reaches `--min-confidence`; everything else
+stays put and is reported as `left-unclear`. `--mark` sets a keyword on every
+message processed and `--mark-unclear` on those left behind. `--jsonl` prints one
+result per line, each with an `action` of `moved`, `left-unclear`,
+`already-there`, `would-move`, `would-leave`, or `none`.
+
+Inbox, Drafts, Sent, Trash and Junk are never labels and never destinations.
+
+**To correct it**, move the message to the right mailbox in any mail client and
+run `classify train` again. Retraining takes seconds, because embeddings are
+cached.
+
+How it works: a small embedding model
+([bge-small-en-v1.5](https://huggingface.co/BAAI/bge-small-en-v1.5), about 130 MB,
+downloaded on first use) turns the sender, subject and preview into a vector.
+Hashed sender and recipient addresses are appended, and a softmax-regression head
+is trained on top. A temperature fitted on the held-out mail scales the
+confidences so a threshold means what it says. Everything runs on CPU: about
+20 messages a second to embed, and no mail leaves your machine.
+
+Files, none of which belong in a repository:
+
+| File | Holds |
+| --- | --- |
+| `~/.config/fastmail-cli/classify.json` | Trained weights, mailbox names and ids |
+| `<cache>/fastmail-cli/models/` | The downloaded embedding model |
+| `<cache>/fastmail-cli/embeddings-*.jsonl` | Cached vectors by email id. Embeddings can be partly inverted back into text, so treat this file like the mail itself. |
+
+`FASTMAIL_CLI_CACHE` overrides the cache directory.
+
+### Watch for Changes
+
+```bash
+# One JSON object per account change, over JMAP push (SSE). Reconnects itself.
+fastmail-cli watch --types Email
+
+# React to new mail from a shell loop
+fastmail-cli watch --types Email | while read -r _; do
+  fastmail-cli classify predict --mailbox Inbox --not-keyword '$classified' \
+    --apply --mark '$classified' --jsonl
+done
+```
+
+### Read, Export and Inspect
+
+```bash
+fastmail-cli get EMAIL_ID --format text     # clean plain-text body, HTML stripped
+fastmail-cli get EMAIL_ID --format html     # raw HTML body
+fastmail-cli links EMAIL_ID                 # anchor text + URL, tracking redirects stripped
+fastmail-cli replied EMAIL_ID               # is the thread's latest message mine?
+fastmail-cli export EMAIL_ID -o archive/    # raw RFC 5322 .eml, auto-named
+```
+
+`search` also takes `--fields id,subject,from` to trim output, `--jsonl` for one
+object per line, `--offset` for paging, and `--since STATE` to return only what
+changed since an earlier search's `state` token.
+
+### Manage Mailboxes
+
+```bash
+fastmail-cli mailbox list
+fastmail-cli mailbox create Receipts --parent PARENT_MAILBOX_ID
+fastmail-cli mailbox delete MAILBOX_ID
+```
+
+### Calendar
+
+Uses CalDAV, so it needs the same app password as Contacts.
+
+```bash
+fastmail-cli calendar list
+fastmail-cli event create --calendar Family --title "Dentist" \
+  --start 2026-03-04T14:30 --duration 45m --location "Main St"
 ```
 
 ### Mark as Read/Unread
@@ -252,6 +419,9 @@ fastmail-cli reply EMAIL_ID --body "Thanks everyone" --all
 
 # Reply with additional CC/BCC
 fastmail-cli reply EMAIL_ID --body "Response" --cc "boss@example.com"
+
+# Markdown body: rendered to HTML, with the Markdown kept as the plain-text part
+fastmail-cli reply EMAIL_ID --markdown --body "**Thanks** — see below."
 
 # Reply from a specific identity
 fastmail-cli reply EMAIL_ID --body "Thanks" --from "alias@yourdomain.com"
