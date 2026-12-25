@@ -637,4 +637,48 @@ mod tests {
         assert!(result.len() <= 200);
         assert!(result.ends_with(".pdf"));
     }
+
+    /// A one-page PDF that says `text`, with a correct cross-reference table.
+    fn pdf_saying(text: &str) -> Vec<u8> {
+        let content = format!("BT /F1 18 Tf 20 100 Td ({text}) Tj ET");
+        let objects = [
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 144] /Contents 4 0 R \
+             /Resources << /Font << /F1 5 0 R >> >> >>"
+                .to_string(),
+            format!(
+                "<< /Length {} >>\nstream\n{content}\nendstream",
+                content.len()
+            ),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string(),
+        ];
+
+        let mut pdf = b"%PDF-1.4\n".to_vec();
+        let mut offsets = Vec::new();
+        for (i, body) in objects.iter().enumerate() {
+            offsets.push(pdf.len());
+            pdf.extend_from_slice(format!("{} 0 obj\n{body}\nendobj\n", i + 1).as_bytes());
+        }
+        let xref = pdf.len();
+        let size = objects.len() + 1;
+        pdf.extend_from_slice(format!("xref\n0 {size}\n0000000000 65535 f \n").as_bytes());
+        for offset in offsets {
+            pdf.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+        }
+        pdf.extend_from_slice(
+            format!("trailer\n<< /Size {size} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n")
+                .as_bytes(),
+        );
+        pdf
+    }
+
+    // extract_text turns every failure into None, so a build whose PDFium
+    // cannot be loaded would otherwise go unnoticed.
+    #[tokio::test]
+    async fn test_extract_text_reads_a_pdf() {
+        let pdf = pdf_saying("Hello from a PDF");
+        let text = extract_text(&pdf, "hello.pdf").await.unwrap();
+        assert_eq!(text.as_deref(), Some("Hello from a PDF"));
+    }
 }

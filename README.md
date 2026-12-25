@@ -47,6 +47,18 @@ and adds to compile time. To build without it:
 cargo install --git https://github.com/radiosilence/fastmail-cli --no-default-features
 ```
 
+#### With Nix
+
+This repository is a flake. The package is built from `Cargo.lock` and takes
+PDFium from nixpkgs instead of downloading it during the build:
+
+```bash
+nix run github:clord/fastmail-cli -- --help
+```
+
+`overlays.default` adds `fastmail-cli` to a nixpkgs of your own, and
+`nix flake check` builds the package, runs the tests and starts the binary.
+
 ### Authentication
 
 1. Generate an API token at [Fastmail Settings > Privacy & Security > Integrations > API tokens](https://app.fastmail.com/settings/security/tokens)
